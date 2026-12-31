@@ -1,4 +1,5 @@
 #include "TouchControls.hpp"
+#include "KeyBinds.hpp"
 
 #include "TaczBuiltinAssets.h"
 #include "gun/LaserColor.h"
@@ -586,7 +587,7 @@ void TouchControls::saveConfigToDisk() const {
 }
 
 std::vector<pl::modmenu::ConfigNodeV2> TouchControls::configNodes() const {
-    return {
+    std::vector<pl::modmenu::ConfigNodeV2> nodes{
         makeToggle("show_buttons", "controls", "Touch buttons", "Show the gun controls on screen.", mButtonsEnabled),
         makeToggle("auto_hide_buttons", "controls", "Hide buttons without a gun", "Show the controls only when you hold a gun.", mCfg.autoHideButtons),
         makeSliderFloat("button_scale", "controls", "Button size", "", mCfg.buttonScale, 1.0f, 0.60f, 1.60f, 0.05f, "x"),
@@ -648,6 +649,11 @@ std::vector<pl::modmenu::ConfigNodeV2> TouchControls::configNodes() const {
 
         makeButton("reload_packs", "tools", "Reload gun packs", "Read the installed gun packs again.")
     };
+    for (int i = 0; i < KeyBinds::kCount; ++i) {
+        nodes.push_back(makeButton(KeyBinds::id(i), "keys", KeyBinds::get().label(i).c_str(),
+            "Toca aqui y pulsa la tecla o boton del mouse. Esc cancela, Supr borra."));
+    }
+    return nodes;
 }
 
 void TouchControls::pushConfigSchema() {
@@ -658,7 +664,8 @@ void TouchControls::pushConfigSchema() {
         .category("graphics", "Graphics")
         .category("sound", "Sound")
         .category("gameplay", "Gameplay")
-        .category("tools", "Tools");
+        .category("tools", "Tools")
+        .category("keys", "Teclado y mouse");
     for (auto& node : configNodes()) builder.node(std::move(node));
     (void)pl::modmenu::setConfigSchemaJson(kModuleId, builder.toJson());
 }
@@ -671,6 +678,7 @@ void TouchControls::registerAll(
     if (mModuleRegistered) return;
     mModId = modId;
     loadConfigFromDisk();
+    KeyBinds::get().load(mConfigPath.parent_path() / "tacz_keybinds.txt");
 
     auto notify = [cb = callbacks.onDirty]() {
         if (cb) cb();
@@ -755,7 +763,10 @@ void TouchControls::registerAll(
             AndroidTaczConfig cfgCopy{};
             {
             std::lock_guard cfgLock(mCfgMutex);
-            if (key == "render_3d") {
+            if (const int bind = KeyBinds::indexOf(key); bind >= 0) {
+                KeyBinds::get().startCapture(bind);
+                persist = true;
+            } else if (key == "render_3d") {
                 mRender3D = parseBool(value);
                 if (callbacks.onRender3DChanged) callbacks.onRender3DChanged(mEnabled && mRender3D);
             } else if (key == "render_arms") {
