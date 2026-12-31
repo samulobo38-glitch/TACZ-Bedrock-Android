@@ -1,0 +1,158 @@
+diff --git a/src/core/Main.cpp b/src/core/Main.cpp
+index 7074ae3..c46b245 100644
+--- a/src/core/Main.cpp
++++ b/src/core/Main.cpp
+@@ -16,6 +16,9 @@
+ #include <vector>
+ 
+ #include <pl/Input.hpp>
++#include "KeyBinds.hpp"
++#include <array>
++#include <mutex>
+ #include <pl/ModMenu.hpp>
+ 
+ #include "InputDispatch.hpp"
+@@ -896,7 +899,7 @@ bool PLMod_Enable() {
+             gMod->hud.inputEpoch()==gMod->inputs.epoch())
+             gMod->anchors.addPendingLook(pitch, yaw);
+     });
+-    gMod->hud.setButtonCallback([](int idx, bool pressed, uint64_t epoch) {
++    static const auto onButton = [](int idx, bool pressed, uint64_t epoch) {
+         if (!gMod || !gMod->active.load(std::memory_order_acquire)) return;
+ 
+         if (!pressed) {
+@@ -951,6 +954,49 @@ bool PLMod_Enable() {
+         }
+         gMod->dirty.store(true, std::memory_order_relaxed);
+         }, idx==5 ? tacz::android::InputDomain::Weapon : tacz::android::InputDomain::Gameplay, idx, false, epoch);
++    };
++    gMod->hud.setButtonCallback(onButton);
++
++
++    // Teclado y mouse: usan las mismas acciones que los botones tactiles.
++    static const auto onBind = [](int code, bool down) -> bool {
++        using tacz::android::KeyBinds;
++        if (!gMod || !gMod->active.load(std::memory_order_acquire)) return false;
++        if (down && KeyBinds::get().capture(code)) {
++            gMod->controls.refreshKeyLabels();
++            return true;
++        }
++        const int idx = KeyBinds::get().actionFor(code);
++        if (idx < 0) return false;
++        static std::array<std::atomic<bool>, KeyBinds::kCount> held{};
++        if (!down) {
++            if (!held[idx].exchange(false)) return false;
++            if (idx < 8) onButton(idx, false, gMod->inputs.epoch());
++            return true;
++        }
++        if (held[idx].load()) return true;  // ignora la repeticion de tecla
++        // Sin arma, en menus o en la mesa, el juego recibe la tecla normal.
++        if (gMod->inMenu.load() || !gMod->inWorld.load() || gMod->launcherModMenu.load() ||
++            gMod->launcherHudEditor.load() || gMod->runtime.isWorkbenchOpen() ||
++            !gMod->runtime.isGunActiveForPitchClamp()) return false;
++        if (gMod->runtime.isRefitOpen() && idx != 5 && idx != 8) return false;
++        held[idx].store(true);
++        if (idx == 8) {
++            queueGameAction([] { if (gMod) gMod->runtime.triggerUnload(); },
++                tacz::android::InputDomain::Weapon, idx);
++        } else {
++            onButton(idx, true, gMod->inputs.epoch());
++        }
++        return true;
++    };
++    static std::once_flag inputOnce;
++    std::call_once(inputOnce, [] {
++        pl::input::registerKeyCallback([](const pl::input::KeyEvent& e) {
++            return onBind(e.keyCode, e.isKeyDown);
++        });
++        pl::input::registerMouseCallback([](const pl::input::MouseEvent& e) {
++            return e.button > 0 && onBind(-e.button, e.isDown);
++        });
+     });
+     gMod->controls.registerAll(gMod->modId, gMod->runtime, std::move(cbs));
+     gMod->creativeTabs.setEnabled(gMod->controls.creativeTabsEnabled());
+diff --git a/src/input/KeyBinds.hpp b/src/input/KeyBinds.hpp
+index 656b972..bbd04f2 100644
+--- a/src/input/KeyBinds.hpp
++++ b/src/input/KeyBinds.hpp
+@@ -6,6 +6,7 @@
+ #include <fstream>
+ #include <mutex>
+ #include <string>
++#include <string_view>
+ 
+ namespace tacz::android {
+ 
+diff --git a/src/input/TouchControls.cpp b/src/input/TouchControls.cpp
+index 21f5450..07da708 100644
+--- a/src/input/TouchControls.cpp
++++ b/src/input/TouchControls.cpp
+@@ -1,4 +1,5 @@
+ #include "TouchControls.hpp"
++#include "KeyBinds.hpp"
+ 
+ #include "TaczBuiltinAssets.h"
+ #include "gun/LaserColor.h"
+@@ -586,7 +587,7 @@ void TouchControls::saveConfigToDisk() const {
+ }
+ 
+ std::vector<pl::modmenu::ConfigNodeV2> TouchControls::configNodes() const {
+-    return {
++    std::vector<pl::modmenu::ConfigNodeV2> nodes{
+         makeToggle("show_buttons", "controls", "Touch buttons", "Show the gun controls on screen.", mButtonsEnabled),
+         makeToggle("auto_hide_buttons", "controls", "Hide buttons without a gun", "Show the controls only when you hold a gun.", mCfg.autoHideButtons),
+         makeSliderFloat("button_scale", "controls", "Button size", "", mCfg.buttonScale, 1.0f, 0.60f, 1.60f, 0.05f, "x"),
+@@ -648,6 +649,11 @@ std::vector<pl::modmenu::ConfigNodeV2> TouchControls::configNodes() const {
+ 
+         makeButton("reload_packs", "tools", "Reload gun packs", "Read the installed gun packs again.")
+     };
++    for (int i = 0; i < KeyBinds::kCount; ++i) {
++        nodes.push_back(makeButton(KeyBinds::id(i), "keys", KeyBinds::get().label(i).c_str(),
++            "Toca aqui y pulsa la tecla o boton del mouse. Esc cancela, Supr borra."));
++    }
++    return nodes;
+ }
+ 
+ void TouchControls::pushConfigSchema() {
+@@ -658,7 +664,8 @@ void TouchControls::pushConfigSchema() {
+         .category("graphics", "Graphics")
+         .category("sound", "Sound")
+         .category("gameplay", "Gameplay")
+-        .category("tools", "Tools");
++        .category("tools", "Tools")
++        .category("keys", "Teclado y mouse");
+     for (auto& node : configNodes()) builder.node(std::move(node));
+     (void)pl::modmenu::setConfigSchemaJson(kModuleId, builder.toJson());
+ }
+@@ -671,6 +678,7 @@ void TouchControls::registerAll(
+     if (mModuleRegistered) return;
+     mModId = modId;
+     loadConfigFromDisk();
++    KeyBinds::get().load(mConfigPath.parent_path() / "tacz_keybinds.txt");
+ 
+     auto notify = [cb = callbacks.onDirty]() {
+         if (cb) cb();
+@@ -755,7 +763,10 @@ void TouchControls::registerAll(
+             AndroidTaczConfig cfgCopy{};
+             {
+             std::lock_guard cfgLock(mCfgMutex);
+-            if (key == "render_3d") {
++            if (const int bind = KeyBinds::indexOf(key); bind >= 0) {
++                KeyBinds::get().startCapture(bind);
++                persist = true;
++            } else if (key == "render_3d") {
+                 mRender3D = parseBool(value);
+                 if (callbacks.onRender3DChanged) callbacks.onRender3DChanged(mEnabled && mRender3D);
+             } else if (key == "render_arms") {
+diff --git a/src/input/TouchControls.hpp b/src/input/TouchControls.hpp
+index bcd0eb0..678700f 100644
+--- a/src/input/TouchControls.hpp
++++ b/src/input/TouchControls.hpp
+@@ -52,6 +52,7 @@ public:
+     void applyHudLayoutPatch(const HudLayoutPatch& patch, bool commit);
+ 
+     void flushPendingSave();
++    void refreshKeyLabels() { pushConfigSchema(); }
+     void unregisterAll();
+ 
+     [[nodiscard]] bool enabled() const { return mEnabled; }
